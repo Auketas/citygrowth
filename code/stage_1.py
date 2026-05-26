@@ -21,7 +21,7 @@ os.chdir("C:/Users/Auke/city_growth")
 #         ee.ImageCollection("COPERNICUS/S2")
 #         .filterBounds(aoi).filterDate(start, end)
 #         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 20))
-#         .select(["B2", "B3", "B4", "B8"])
+#         .select(["B2", "B3", "B4", "B8", "B11"])
 #         .median().clip(aoi)
 #     )
 #     labels = (
@@ -81,6 +81,18 @@ def load_year(year):
     with rasterio.open(f"{DATA_DIR}/labels_{year}.tif") as src:
         y = src.read(1).astype(np.uint8)
     assert X.shape[:2] == y.shape, f"Shape mismatch for year {year}"
+    # Compute spectral indices from raw bands before normalisation
+    # Bands (4-band export): B2=0, B3=1, B4=2, B8=3
+    # Bands (5-band export): B2=0, B3=1, B4=2, B8=3, B11=4
+    b3, b4, b8 = X[:, :, 1], X[:, :, 2], X[:, :, 3]
+    ndvi = (b8 - b4) / (b8 + b4 + 1e-6)   # vegetation — urban is low
+    ndwi = (b3 - b8) / (b3 + b8 + 1e-6)   # water — separates water from urban
+    indices = [ndvi[:, :, None], ndwi[:, :, None]]
+    if X.shape[-1] == 5:
+        b11 = X[:, :, 4]
+        ndbi = (b11 - b8) / (b11 + b8 + 1e-6)  # built-up — high for urban
+        indices.append(ndbi[:, :, None])
+    X = np.concatenate([X, *indices], axis=-1)
     X = normalize_image(X)
     y = (y == 6).astype(np.uint8)  # Dynamic World class 6 = built-up
     valid = ~np.isnan(X).any(axis=-1)
@@ -104,48 +116,65 @@ years = available_years(DATA_DIR)
 if len(years) < 2:
     raise RuntimeError(f"Need at least 2 years of data in {DATA_DIR}/; found: {years}")
 
-# Hold out the most recent year for evaluation
-train_years = years[:-1]
-test_year   = years[-1]
+N_HOLDOUT = 3  # rolling evaluation over the last N years
+
 print(f"Years available: {years}")
-print(f"Training on: {train_years}  |  Testing on: {test_year}\n")
+print(f"Rolling evaluation — holding out each of the last {N_HOLDOUT} years in turn\n")
+print("=" * 60)
 
-# --- Build training set ---
-X_parts, y_parts = [], []
-for year in train_years:
-    X, y, valid = load_year(year)
-    Xs, ys = sample_balanced(X, y, valid, SAMPLES_PER_CLASS)
-    print(f"{year}: {X.shape[0]}x{X.shape[1]} px — {valid.sum():,} valid — sampled {len(ys):,} ({ys.mean():.1%} urban)")
-    X_parts.append(Xs)
-    y_parts.append(ys)
+# Cache loaded years to avoid re-reading from disk each fold
+year_cache = {}
+def get_year(year):
+    if year not in year_cache:
+        year_cache[year] = load_year(year)
+    return year_cache[year]
 
-X_train = np.concatenate(X_parts)
-y_train = np.concatenate(y_parts)
+clf = None
+for fold, test_year in enumerate(years[-N_HOLDOUT:], 1):
+    train_years = [y for y in years if y < test_year]
+    print(f"\nFold {fold}/{N_HOLDOUT} — train: {train_years}  |  test: {test_year}")
 
-# --- Test set ---
-X_test, y_test, valid_test = load_year(test_year)
-X_test_flat = X_test.reshape(-1, X_test.shape[-1])[valid_test.reshape(-1)]
-y_test_flat = y_test.reshape(-1)[valid_test.reshape(-1)]
-print(f"\n{test_year} (test): {X_test.shape[0]}x{X_test.shape[1]} px — {valid_test.sum():,} valid ({y_test_flat.mean():.1%} urban)")
+    # --- Build training set ---
+    X_parts, y_parts = [], []
+    for year in train_years:
+        X, y, valid = get_year(year)
+        Xs, ys = sample_balanced(X, y, valid, SAMPLES_PER_CLASS)
+        print(f"  {year}: sampled {len(ys):,} ({ys.mean():.1%} urban)")
+        X_parts.append(Xs)
+        y_parts.append(ys)
 
-# --- Train ---
-print(f"\nTraining Random Forest on {len(y_train):,} samples...")
-clf = RandomForestClassifier(n_estimators=200, n_jobs=-1, random_state=42)
-clf.fit(X_train, y_train)
+    X_train = np.concatenate(X_parts)
+    y_train = np.concatenate(y_parts)
 
-# --- Evaluate ---
-print(f"\nEvaluating on held-out {test_year}:")
-y_pred = clf.predict(X_test_flat)
-print(classification_report(y_test_flat, y_pred, target_names=["non-urban", "urban"]))
-print("Confusion matrix (rows=actual, cols=predicted):")
-print(confusion_matrix(y_test_flat, y_pred))
+    # --- Test set ---
+    X_test, y_test, valid_test = get_year(test_year)
+    X_test_flat = X_test.reshape(-1, X_test.shape[-1])[valid_test.reshape(-1)]
+    y_test_flat = y_test.reshape(-1)[valid_test.reshape(-1)]
+    print(f"  {test_year} (test): {valid_test.sum():,} valid pixels ({y_test_flat.mean():.1%} urban)")
 
-bands = ["B2 Blue", "B3 Green", "B4 Red", "B8 NIR"]
-print("\nFeature importances:")
+    # --- Train ---
+    print(f"  Training on {len(y_train):,} samples...")
+    clf = RandomForestClassifier(n_estimators=200, n_jobs=-1, random_state=42)
+    clf.fit(X_train, y_train)
+
+    # --- Evaluate ---
+    y_pred = clf.predict(X_test_flat)
+    print(f"\n  Results for {test_year}:")
+    print(classification_report(y_test_flat, y_pred, target_names=["non-urban", "urban"]))
+    print("  Confusion matrix (rows=actual, cols=predicted):")
+    print(" ", confusion_matrix(y_test_flat, y_pred))
+    print("=" * 60)
+
+# Feature importances from the final fold (most data, most relevant)
+n_bands = clf.n_features_in_
+band_names_4 = ["B2 Blue", "B3 Green", "B4 Red", "B8 NIR", "NDVI", "NDWI"]
+band_names_5 = ["B2 Blue", "B3 Green", "B4 Red", "B8 NIR", "B11 SWIR", "NDVI", "NDWI", "NDBI"]
+bands = band_names_5 if n_bands == 8 else band_names_4
+print("\nFeature importances (final fold):")
 for band, imp in zip(bands, clf.feature_importances_):
     print(f"  {band}: {imp:.3f}")
 
-# --- Save model ---
+# --- Save final model (trained on all years except last, matches last fold) ---
 os.makedirs("models", exist_ok=True)
 joblib.dump(clf, "models/urban_classifier.pkl")
 print("\nModel saved to models/urban_classifier.pkl")

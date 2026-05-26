@@ -3,9 +3,12 @@ __pycache__/
 *.pyc
 
 # Data
-data/raw/
-data/processed/
+data/
 *.tif
+
+# Large model artefacts
+*.pkl
+*.pt
 
 # Environments
 .env
